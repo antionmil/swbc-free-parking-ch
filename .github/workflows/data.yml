@@ -41,7 +41,7 @@ jobs:
           if git diff --quiet -- public/data; then echo "unchanged"; exit 0; fi
           git config user.name "parking-data-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          changed=$(git diff --name-only -- public/data | xargs -n1 basename | sed 's/\.json$//' | paste -sd', ' -)
+          changed=$(git diff --name-only -- public/data | sed 's|.*/||; s|\.json$||' | sort | tr '\n' ' ' | sed 's/ $//; s/ /, /g')
           git add public/data
           git commit -m "data: refreshed $changed"
           git push
