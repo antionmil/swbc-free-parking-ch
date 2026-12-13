@@ -36,36 +36,61 @@
  *   - White disc spaces (art Parkscheibe) are dropped: the data gives no
  *     maximum duration for them, so there is no instruction to give.
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 const WFS = "https://www.ogd.stadt-zuerich.ch/wfs/geoportal";
 const layer = (service, name) =>
   `${WFS}/${service}?SERVICE=WFS&VERSION=1.1.0&REQUEST=GetFeature&TYPENAME=${name}&OUTPUTFORMAT=GeoJSON&SRSNAME=EPSG:4326`;
 
-async function fetchText(url, init = {}) {
-  for (let attempt = 1; attempt <= 3; attempt++) {
+/* Every request carries its own deadline. Without one a hung connection sits
+   on undici's default, and the three retries below finish long before the
+   first attempt has given up — which is how four cities "failed" in 30
+   seconds against servers that were answering fine, just slowly. */
+const TIMEOUT_MS = 120_000;
+
+async function fetchText(url, init = {}, { timeout = TIMEOUT_MS, attempts = 3 } = {}) {
+  let last;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
-      const res = await fetch(url, { ...init, headers: { "user-agent": "freeparking.onedaybuilt.com data build", ...(init.headers ?? {}) } });
-      if (!res.ok) throw new Error(`${res.status}`);
+      const res = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(timeout),
+        headers: { "user-agent": "freeparking.onedaybuilt.com data build", ...(init.headers ?? {}) },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return await res.text();
     } catch (err) {
-      if (attempt === 3) throw new Error(`${url.slice(0, 120)} failed: ${err.message}`);
+      last = err;
+      if (attempt === attempts) break;
       await new Promise((r) => setTimeout(r, 8000 * attempt));
     }
   }
+  throw new Error(`${url.slice(0, 120)} failed: ${reason(last)}`);
+}
+
+/** fetch() reports almost everything as the same two words. The cause carries
+ *  the fact worth printing — a refused connection and a timeout need
+ *  different answers from whoever reads the log. */
+function reason(err) {
+  const code = err?.cause?.code ?? err?.code;
+  if (err?.name === "TimeoutError") return `no answer within ${TIMEOUT_MS / 1000}s`;
+  return code ? `${err.message} (${code})` : (err?.message ?? String(err));
 }
 
 async function get(url, { allowEmpty = false } = {}) {
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const res = await fetch(url, { headers: { "user-agent": "freeparking.onedaybuilt.com data build" } });
-      if (!res.ok) throw new Error(`${res.status}`);
+      const res = await fetch(url, {
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+        headers: { "user-agent": "freeparking.onedaybuilt.com data build" },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
       if (!Array.isArray(json.features) || (!allowEmpty && json.features.length === 0)) throw new Error("no features");
       return json.features;
     } catch (err) {
-      if (attempt === 3) throw new Error(`${url} failed: ${err.message}`);
+      if (attempt === 3) throw new Error(`${url} failed: ${reason(err)}`);
       await new Promise((r) => setTimeout(r, 5000 * attempt));
     }
   }
@@ -416,15 +441,48 @@ function middleOf(coords, convert = lonLat) {
 const osmCache = new Map();
 const NOT_FOR_CARS = /^(footway|path|pedestrian|steps|cycleway|bridleway|corridor|platform|track|elevator|via_ferrata|proposed|construction)$/;
 
+/* One Overpass instance is a single point of failure, and the main one answers
+   a city-sized query in 30 to 45 seconds when it is busy and 502s when it is
+   busier. Both of these returned the full 6.2 MB from a GitHub runner when
+   measured on 13 Dec 2026; the job now walks the list rather than giving up on
+   the first. */
+const OVERPASS = [
+  "https://overpass-api.de/api/interpreter",
+  "https://overpass.osm.ch/api/interpreter",
+  "https://overpass.private.coffee/api/interpreter",
+  "https://overpass.kumi.systems/api/interpreter",
+];
+
+async function overpass(query) {
+  const errors = [];
+  for (const host of OVERPASS) {
+    try {
+      const text = await fetchText(
+        host,
+        {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: `data=${encodeURIComponent(query)}`,
+        },
+        { attempts: 2 },
+      );
+      // A mirror that is up but refusing work answers 200 with a few hundred
+      // bytes of remark. Treat that as a miss and move to the next one.
+      if (text.length < 5000) throw new Error(`answered ${text.length} bytes, not a result`);
+      if (host !== OVERPASS[0]) console.log(`  overpass: used ${new URL(host).host}`);
+      return text;
+    } catch (err) {
+      errors.push(`${new URL(host).host}: ${err.message.replace(/^\S+ failed: /, "")}`);
+    }
+  }
+  throw new Error(`every Overpass mirror failed — ${errors.join("; ")}`);
+}
+
 async function osmWays(box) {
   const key = JSON.stringify(box);
   if (osmCache.has(key)) return osmCache.get(key);
   const query = `[out:json][timeout:180];way["highway"]["name"](${box.s},${box.w},${box.n},${box.e});out geom;`;
-  const text = await fetchText("https://overpass-api.de/api/interpreter", {
-    method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: `data=${encodeURIComponent(query)}`,
-  });
+  const text = await overpass(query);
   const ways = JSON.parse(text).elements.filter((e) => e.type === "way" && e.geometry && e.tags?.name && !NOT_FOR_CARS.test(e.tags.highway ?? ""));
   if (ways.length < 500) throw new Error(`only ${ways.length} named streets from OpenStreetMap — refusing to use that`);
   osmCache.set(key, ways);
@@ -775,10 +833,22 @@ const CITIES = {
   basel: { file: "basel.json", build: buildBasel },
 };
 
+/* One city's server having a bad night used to throw away the whole run: the
+   script exited 1 before anything was committed, so the five cities that HAD
+   answered kept serving data they had already beaten. From 8 Dec 2026 that
+   turned a reachability problem at one source into six stale cities and a
+   failing job every morning.
+ *
+ * A city that fails now keeps its published file — which is what `publish`
+ * already guarantees — and the ones that answered are written and committed.
+ * The run only fails when NOTHING came back, because that is the case where
+ * nobody can tell the difference between a broken script and a quiet night. */
 async function main() {
   const only = process.argv[2];
   const names = only ? [only] : Object.keys(CITIES);
-  let failed = 0;
+  const refreshed = [];
+  const held = [];
+
   for (const name of names) {
     const city = CITIES[name];
     if (!city) throw new Error(`unknown city ${name}`);
@@ -786,12 +856,36 @@ async function main() {
       const { out, summary } = await city.build();
       const written = publish(city.file, out);
       console.log(`== ${name}\n  ${[...summary, written].join("\n  ")}`);
+      refreshed.push(name);
     } catch (err) {
-      failed++;
-      console.error(`== ${name} FAILED: ${err.message}`);
+      held.push({ name, why: err.message });
+      console.error(`== ${name} HELD: ${err.message}`);
     }
   }
-  if (failed) process.exit(1);
+
+  const line = [
+    `refreshed ${refreshed.length}/${names.length}: ${refreshed.join(", ") || "none"}`,
+    held.length ? `held: ${held.map((h) => h.name).join(", ")}` : "",
+  ].filter(Boolean).join(" · ");
+  console.log(`\n${line}`);
+
+  if (process.env.GITHUB_STEP_SUMMARY) {
+    const rows = [
+      `### Parking data\n`,
+      `**Refreshed:** ${refreshed.join(", ") || "none"}`,
+      held.length ? `\n**Held on the last good file:**\n` : "",
+      ...held.map((h) => `- \`${h.name}\` — ${h.why}`),
+    ];
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, rows.join("\n") + "\n");
+  }
+
+  // Exit 1 only when every city failed: that is a broken script or a dead
+  // network, and it should wake somebody. A single unreachable source should
+  // not page anybody daily about something they cannot fix.
+  if (!refreshed.length) {
+    console.error("\nnothing refreshed — failing so this is seen");
+    process.exit(1);
+  }
 }
 
 // pathToFileURL, not a template string: the project path has spaces, which a

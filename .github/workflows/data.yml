@@ -1,7 +1,12 @@
-# Rebuild public/data/zurich.json (City of Zurich) and public/data/geneve.json
-# (Canton of Geneva, SITG) every night, and commit them when they changed. The
-# commit redeploys the site on Vercel. A city whose server fails keeps its old
-# file; the job still fails so it is seen.
+# Rebuild public/data/<city>.json every night and commit the files that
+# changed. The commit redeploys the site on Vercel.
+#
+# A city whose server does not answer keeps its last published file and the
+# run carries on: before 13 Dec 2026 one unreachable source exited the script
+# before the commit step, so five cities that HAD answered kept serving older
+# data than they had just fetched, every morning for a week.
+#
+# The run fails only when no city at all came back.
 name: Refresh parking data
 
 on:
@@ -15,6 +20,10 @@ permissions:
 jobs:
   refresh:
     runs-on: ubuntu-latest
+    # Overpass answers a city-sized query in 30-45s when busy, and the job
+    # walks four mirrors; the default 360 minutes would let a hung run sit all
+    # morning, and 30 is comfortably more than a healthy run needs.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -22,7 +31,7 @@ jobs:
           node-version: 24
       - name: Build the data files
         run: node scripts/build-data.mjs
-      - name: Check the rules and the new file before publishing
+      - name: Check the rules and the files before publishing
         run: |
           node --experimental-strip-types --no-warnings qa/rules.test.mjs
           node --experimental-strip-types --no-warnings qa/finder.test.mjs
@@ -32,6 +41,7 @@ jobs:
           if git diff --quiet -- public/data; then echo "unchanged"; exit 0; fi
           git config user.name "parking-data-bot"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          changed=$(git diff --name-only -- public/data | xargs -n1 basename | sed 's/\.json$//' | paste -sd', ' -)
           git add public/data
-          git commit -m "data: parking files, Zurich stand $(node -e "console.log(require('./public/data/zurich.json').stand)")"
+          git commit -m "data: refreshed $changed"
           git push
