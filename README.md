@@ -190,12 +190,37 @@ node qa/contrast.mjs                                             # every text co
 ## The data refresh
 
 `.github/workflows/data.yml` runs `scripts/build-data.mjs` at 02:30 UTC for
-all five cities, runs every test file against the new files, and commits
-`public/data/` only if it changed. Geneva's file carries its fetch date, so it
-changes — and redeploys — once a day. A city whose server fails keeps its old
-file and fails the job; the other city still updates. The commit redeploys on Vercel. If the city's WFS fails,
-the job fails and the site keeps serving yesterday's file with yesterday's
-date on it.
+all six cities, runs every test file against the new files, and commits
+`public/data/` only if it changed. The commit redeploys on Vercel.
+
+A city whose server does not answer is **held**: it keeps its last published
+file, and the run carries on and publishes the cities that did answer. The run
+fails only when nothing at all came back. That is not how it started, and the
+difference cost a week — from 8 to 13 December 2026 the job failed every
+morning and committed nothing, because the script exited on the first failure
+before reaching the commit step. One unreachable host held six cities hostage.
+
+Three faults were found on 13 December, measured from inside a runner rather
+than guessed at:
+
+- **Two Swiss municipal hosts refuse GitHub's runners outright.**
+  `www.ogd.stadt-zuerich.ch` (Zurich) and `map.stadtluzern.ch` (Lucerne) both
+  answer nothing — `UND_ERR_CONNECT_TIMEOUT` — from ubuntu-latest in Oregon
+  and ubuntu-22.04 in Iowa, over IPv4 and IPv6, while the same request from
+  Switzerland returns 200 in 0.6 s. No retry fixes that. Refreshing those two
+  needs a European network: a Vercel function in `fra1`, or any Swiss host.
+  Until then they are held, and the page keeps showing each city's own date.
+- **Overpass needs time and a second address.** A city-sized query takes
+  30–45 s when the main instance is busy, and 502s when it is busier. The
+  fetch helper set no timeout at all, so Bern, Lucerne, Lausanne and Basel
+  "failed" in 30 seconds against a server that was answering. Every request
+  now carries a 120 s deadline and walks four mirrors — `overpass-api.de` and
+  `overpass.osm.ch` both returned the full 6.2 MB from a runner. A mirror that
+  answers 200 with a few hundred bytes of remark is treated as a miss, not as
+  data.
+- **`fetch()` says "fetch failed" for everything.** The cause carries the fact
+  worth printing, so the log now distinguishes a refused connection from a
+  timeout — they need different answers from whoever reads it.
 
 ## Found by the live audit, after the copy buttons shipped
 
